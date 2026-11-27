@@ -41,6 +41,7 @@ type container struct {
 	key   string
 	bot   *telegram.BotAPI
 	recv  int64
+	count int
 	users []int64
 }
 type maps[T comparable] struct {
@@ -54,6 +55,9 @@ func (c *container) stop() {
 	c.bot, c.ch = nil, nil
 }
 func (m *maps[T]) set(v T, s string) {
+	if len(s) == 0 {
+		return
+	}
 	m.lock.Lock()
 	m.v[v] = caption{Tag: s, Time: time.Now().Add(captionTimeout)}
 	m.lock.Unlock()

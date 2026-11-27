@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	telegram "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
@@ -108,9 +109,10 @@ func getTarget(m *telegram.Message) (string, string) {
 	return "", ""
 }
 func (c *container) add(x context.Context, f *Forwarder, v, m, d string, o chan<- telegram.Chattable) uint8 {
-	f.log.Trace(`[bot %d]: Processing ID "%s" (mime: %s) for addition..`, c.bot.Self.ID, v, m)
+	f.log.Trace(`[bot %d]: Processing ID "%s" (mime: %s, cap: "%s") for addition..`, c.bot.Self.ID, v, m, d)
 	i, err := loadImage(x, c.bot, v, m)
 	if err == errNotImage {
+		f.log.Debug(`[bot %d]: ID "%s" is not an image (is %s), trying alternate posting method!`, c.bot.Self.ID, v, m)
 		switch {
 		case strings.HasSuffix(m, "/gif"):
 			o <- telegram.AnimationConfig{
@@ -280,22 +282,7 @@ func (c *container) receive(x context.Context, f *Forwarder, g *sync.WaitGroup, 
 					o <- telegram.NewMessage(n.Message.Chat.ID, "I'm sorry, but I cannot process that image.")
 				}
 			default:
-				var (
-					s  string
-					ok bool
-				)
-				if len(n.Message.MediaGroupID) > 0 {
-					if s, ok = f.groups.get(n.Message.MediaGroupID, false); !ok {
-						if s, ok = f.caps.get(n.Message.From.ID, true); ok {
-							f.groups.set(n.Message.MediaGroupID, s)
-						} else if len(n.Message.Caption) > 0 {
-							f.groups.set(n.Message.MediaGroupID, n.Message.Caption)
-						}
-					}
-				} else if s, ok = f.caps.get(n.Message.From.ID, true); !ok {
-					s = n.Message.Caption
-				}
-				switch c.add(x, f, i, m, s, o) {
+				switch c.add(x, f, i, m, f.caption(c.bot.Self.ID, n.Message), o) {
 				case addFailed:
 					o <- telegram.NewMessage(n.Message.Chat.ID, "I'm sorry, but I cannot process that image.")
 				case addSuccess:
@@ -316,6 +303,19 @@ func (c *container) receive(x context.Context, f *Forwarder, g *sync.WaitGroup, 
 						DisableWebPagePreview: false,
 					}
 				}
+			}
+			if c.count > 10 {
+				f.log.Debug("[bot %d]: Sleeping for 20 seconds to avoid rate limit!", c.bot.Self.ID)
+				o <- telegram.NewMessage(
+					n.Message.Chat.ID,
+					"Please wait, I'm pausing to prevent rate limiting.",
+				)
+				y, z := context.WithTimeout(x, 20*time.Second)
+				<-y.Done()
+				z()
+				c.count = 0
+			} else {
+				c.count++
 			}
 		case <-x.Done():
 			f.log.Debug("Stopping Telegram receiver thread.")

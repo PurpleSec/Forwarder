@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -198,4 +199,36 @@ func New(s string, empty bool) (*Forwarder, error) {
 		caps:   maps[int64]{v: make(map[int64]caption)},
 		groups: maps[string]{v: make(map[string]caption)},
 	}, nil
+}
+func (f *Forwarder) caption(id int64, m *telegram.Message) string {
+	f.log.Trace(`[bot %d]: Resolving caption for "%d"..`, id, m.MessageID)
+	if len(m.MediaGroupID) > 0 {
+		f.log.Trace(`[bot %d]: Message "%d" has MediaGroupID=%s.`, id, m.MessageID, m.MediaGroupID)
+		if v, ok := f.groups.get(m.MediaGroupID, false); ok {
+			f.log.Trace(`[bot %d]: MediaGroupID=%s returned caption "%s"!`, id, m.MediaGroupID, v)
+			return v
+		}
+	}
+	if v, ok := f.caps.get(m.From.ID, false); ok {
+		f.log.Trace(`[bot %d]: User "%d" returned caption "%s"!`, id, m.From.ID, v)
+		if len(m.MediaGroupID) > 0 && strings.IndexByte(v, 0x23) >= 0 {
+			f.groups.set(m.MediaGroupID, v)
+			f.log.Trace(`[bot %d]: Setting caption "%s" for MediaGroup=%s!`, id, v, m.MediaGroupID)
+		}
+		return v
+	}
+	v := m.Caption
+	if len(m.Text) > 0 {
+		v = m.Text
+	}
+	if len(v) > 0 && strings.IndexByte(v, 0x23) >= 0 {
+		if len(m.MediaGroupID) > 0 {
+			f.log.Trace(`[bot %d]: Setting caption "%s" from received text for MediaGroup=%s!`, id, v, m.MediaGroupID)
+			f.groups.set(m.MediaGroupID, v)
+		} else if len(m.Photo) == 0 && m.Video == nil {
+			f.log.Trace(`[bot %d]: Setting caption "%s" from received text!`, id, v)
+			f.caps.set(m.From.ID, v)
+		}
+	}
+	return v
 }
