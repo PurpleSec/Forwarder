@@ -41,6 +41,7 @@ type container struct {
 	key   string
 	bot   *telegram.BotAPI
 	recv  int64
+	last  time.Time
 	count int
 	users []int64
 }

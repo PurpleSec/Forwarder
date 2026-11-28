@@ -32,6 +32,10 @@ const (
 	addAlreadyExists       = iota
 	addIsNotImage
 	addSuccess
+
+	wait   time.Duration = time.Minute
+	sleep  time.Duration = time.Second * 2
+	period time.Duration = time.Minute * 2
 )
 
 var emptyJpeg = []byte{
@@ -107,6 +111,70 @@ func getTarget(m *telegram.Message) (string, string) {
 		return m.Document.FileID, m.Document.MimeType
 	}
 	return "", ""
+}
+func (c *container) sleep(x context.Context, f *Forwarder, o chan<- telegram.Chattable, i int64) {
+	var (
+		n = time.Now()
+		t time.Duration
+	)
+	if c.last.IsZero() || n.After(c.last.Add(period)) {
+		c.count, c.last, t = 0, n, sleep
+	} else if c.count < 8 {
+		c.count, c.last, t = c.count+1, n, sleep
+	} else {
+		f.log.Debug("[bot %d]: Sleeping for %s to avoid rate limit!", c.bot.Self.ID, wait)
+		o <- telegram.NewMessage(i, "Please wait, I'm pausing to prevent rate limiting.")
+		c.count, c.last, t = 0, n, wait
+	}
+	y, z := context.WithTimeout(x, t)
+	<-y.Done()
+	z()
+}
+func (c *container) send(x context.Context, f *Forwarder, g *sync.WaitGroup, o <-chan telegram.Chattable) {
+	f.log.Debug("[bot %d]: Starting Telegram sender thread..", c.bot.Self.ID)
+	for g.Add(1); ; {
+		select {
+		case n := <-o:
+			if _, err := c.bot.Request(n); err != nil {
+				f.log.Error(`[bot %d]: Error sending Telegram message to chat: %s!`, c.bot.Self.ID, err.Error())
+			}
+		case <-x.Done():
+			f.log.Debug("Stopping Telegram sender thread.")
+			g.Done()
+			return
+		}
+	}
+}
+func (c *container) delete(x context.Context, f *Forwarder, v, m string, o chan<- telegram.Chattable) bool {
+	f.log.Trace(`[bot %d]: Processing ID "%s" for deletion..`, c.bot.Self.ID, v)
+	i, err := loadImage(x, c.bot, v, m)
+	if err != nil {
+		f.log.Error(`[bot %d]: Received an error processing Image "%s" (mime: %s): %s!`, c.bot.Self.ID, v, m, err.Error())
+		return false
+	}
+	f.log.Debug("[bot %d]: Processing complete: %s", c.bot.Self.ID, i)
+	var (
+		e uint64
+		r *sql.Rows
+	)
+	if r, err = f.sql.QueryContext(x, "delete", i.Sum, c.bot.Self.ID); err != nil {
+		f.log.Error(`[bot %d]: Received an error querying the database for %s: %s!`, c.bot.Self.ID, i, err.Error())
+		return false
+	}
+	for r.Next() {
+		if err = r.Scan(&e); err != nil {
+			break
+		}
+	}
+	switch r.Close(); {
+	case err != nil:
+		f.log.Error("[bot %d]: Received an error scanning the query results: %s!", c.bot.Self.ID, err.Error())
+		return false
+	case e != 0:
+		f.log.Debug(`[bot %d]: Removing Message with ID "%d"..`, c.bot.Self.ID, e)
+		o <- telegram.NewDeleteMessage(c.recv, int(e))
+	}
+	return true
 }
 func (c *container) add(x context.Context, f *Forwarder, v, m, d string, o chan<- telegram.Chattable) uint8 {
 	f.log.Trace(`[bot %d]: Processing ID "%s" (mime: %s, cap: "%s") for addition..`, c.bot.Self.ID, v, m, d)
@@ -195,52 +263,6 @@ func (c *container) add(x context.Context, f *Forwarder, v, m, d string, o chan<
 	f.log.Debug(`[bot %d]: Update to Placeholder "%d" with %s completed!`, c.bot.Self.ID, p, i)
 	return addSuccess
 }
-func (c *container) send(x context.Context, f *Forwarder, g *sync.WaitGroup, o <-chan telegram.Chattable) {
-	f.log.Debug("[bot %d]: Starting Telegram sender thread..", c.bot.Self.ID)
-	for g.Add(1); ; {
-		select {
-		case n := <-o:
-			if _, err := c.bot.Request(n); err != nil {
-				f.log.Error(`[bot %d]: Error sending Telegram message to chat: %s!`, c.bot.Self.ID, err.Error())
-			}
-		case <-x.Done():
-			f.log.Debug("Stopping Telegram sender thread.")
-			g.Done()
-			return
-		}
-	}
-}
-func (c *container) delete(x context.Context, f *Forwarder, v, m string, o chan<- telegram.Chattable) bool {
-	f.log.Trace(`[bot %d]: Processing ID "%s" for deletion..`, c.bot.Self.ID, v)
-	i, err := loadImage(x, c.bot, v, m)
-	if err != nil {
-		f.log.Error(`[bot %d]: Received an error processing Image "%s" (mime: %s): %s!`, c.bot.Self.ID, v, m, err.Error())
-		return false
-	}
-	f.log.Debug("[bot %d]: Processing complete: %s", c.bot.Self.ID, i)
-	var (
-		e uint64
-		r *sql.Rows
-	)
-	if r, err = f.sql.QueryContext(x, "delete", i.Sum, c.bot.Self.ID); err != nil {
-		f.log.Error(`[bot %d]: Received an error querying the database for %s: %s!`, c.bot.Self.ID, i, err.Error())
-		return false
-	}
-	for r.Next() {
-		if err = r.Scan(&e); err != nil {
-			break
-		}
-	}
-	switch r.Close(); {
-	case err != nil:
-		f.log.Error("[bot %d]: Received an error scanning the query results: %s!", c.bot.Self.ID, err.Error())
-		return false
-	case e != 0:
-		f.log.Debug(`[bot %d]: Removing Message with ID "%d"..`, c.bot.Self.ID, e)
-		o <- telegram.NewDeleteMessage(c.recv, int(e))
-	}
-	return true
-}
 func (c *container) receive(x context.Context, f *Forwarder, g *sync.WaitGroup, o chan<- telegram.Chattable, r <-chan telegram.Update) {
 	f.log.Debug("[bot %d]: Starting Telegram receiver thread..", c.bot.Self.ID)
 	for g.Add(1); ; {
@@ -304,19 +326,7 @@ func (c *container) receive(x context.Context, f *Forwarder, g *sync.WaitGroup, 
 					}
 				}
 			}
-			if c.count > 10 {
-				f.log.Debug("[bot %d]: Sleeping for 20 seconds to avoid rate limit!", c.bot.Self.ID)
-				o <- telegram.NewMessage(
-					n.Message.Chat.ID,
-					"Please wait, I'm pausing to prevent rate limiting.",
-				)
-				y, z := context.WithTimeout(x, 20*time.Second)
-				<-y.Done()
-				z()
-				c.count = 0
-			} else {
-				c.count++
-			}
+			c.sleep(x, f, o, n.Message.Chat.ID)
 		case <-x.Done():
 			f.log.Debug("Stopping Telegram receiver thread.")
 			g.Done()
